@@ -20,6 +20,7 @@ import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { AsintaEmblem, AsintaWordmark, BaleLogo } from '@/components/ui/AsintaLogo';
 import { AsintaLoader } from '@/components/ui/AsintaLoader';
+import { CompanyTagline } from '@/components/ui/CompanyTagline';
 
 const MIDDLEWARE_ERRORS: Record<string, string> = {
   no_profile:
@@ -298,9 +299,7 @@ export default function LoginPage() {
                   <BaleLogo height={16} />
                 </div>
               </div>
-              <p className="text-xs text-white/85 font-medium leading-snug">
-                Architecture curated to your style — built with quality and precision.
-              </p>
+              <CompanyTagline variant="dark" className="font-medium" />
             </div>
           </div>
 
@@ -352,9 +351,7 @@ export default function LoginPage() {
               </div>
 
               <div className="space-y-2">
-                <p className="text-2xl font-extrabold tracking-tight text-white leading-snug">
-                  Architecture curated to your style — built with quality and precision.
-                </p>
+                <CompanyTagline variant="dark" className="text-lg text-white/90" />
                 <p className="text-xs text-white/75 leading-relaxed pt-1">
                   Unified project billing, site expense ledger, daily workforce attendance, and automated payroll.
                 </p>

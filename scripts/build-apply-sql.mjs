@@ -62,7 +62,9 @@ const BUNDLES = [
       name === '20261103000001_attendance_history.sql' ||
       name === '20261103000002_payroll_input_snapshot.sql' ||
       name === '20261103000003_sms_history.sql' ||
-      name === '20261103000004_payroll_attendance_matrix.sql',
+      name === '20261103000004_payroll_attendance_matrix.sql' ||
+      name === '20261223000000_repair_advance_deduction_rpc.sql' ||
+      name === '20261223000001_supervisor_leave_requests.sql',
   },
 ];
 

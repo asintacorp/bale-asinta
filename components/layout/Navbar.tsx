@@ -21,6 +21,7 @@ import {
   Users,
   Receipt,
   CalendarClock,
+  CalendarOff,
   MessageSquareShare,
   UserCheck,
   History,
@@ -132,6 +133,12 @@ const FOUNDER_DROPDOWN_GROUPS: NavDropdownGroup[] = [
         icon: UserPlus,
       },
       {
+        label: 'Leave Requests',
+        description: 'Supervisor leave filing & Founder review',
+        href: '/leave',
+        icon: CalendarOff,
+      },
+      {
         label: 'Worker Bale',
         description: 'Cash advances & deduction balances',
         href: '/advances',
@@ -175,6 +182,7 @@ const SUPERVISOR_TOP_LINKS = [
   { label: 'Roll Call', href: '/attendance', tab: 'terminal', icon: UserCheck },
   { label: 'History', href: '/attendance?tab=history', tab: 'history', icon: History },
   { label: 'Workforce', href: '/attendance?tab=workforce', tab: 'workforce', icon: UserPlus },
+  { label: 'Leave', href: '/leave', tab: null, icon: CalendarOff },
   { label: 'Assigned Projects', href: '/projects', tab: null, icon: FolderKanban },
 ];
 
@@ -426,7 +434,7 @@ export const Navbar: React.FC<NavbarProps> = ({ showDesktopNavigation = true }) 
       const siteName = projects.find((project) => project.id === siteId)?.name || 'Site';
       const requestCount = siteNotifications.length;
       const requestedTotal = siteNotifications.reduce(
-        (sum, notification) => sum + notification.requested_amount,
+        (sum, notification) => sum + (notification.requested_amount ?? 0),
         0
       );
       const eventIds = siteNotifications.map((notification) => notification.id).sort();
@@ -447,6 +455,24 @@ export const Navbar: React.FC<NavbarProps> = ({ showDesktopNavigation = true }) 
         timestampPrefix: 'Latest',
       });
     });
+
+    userNotifications
+      .filter((notification) => notification.event_type === 'leave_request_submitted' && !notification.read_at)
+      .forEach((notification) => {
+        allNotifications.push({
+          id: `founder-leave-${notification.id}`,
+          signature: `founder-leave:${notification.id}`,
+          title: 'New leave request',
+          description: 'A Supervisor filed a leave request awaiting Founder review.',
+          actionLabel: 'Review leave requests',
+          href: '/leave',
+          variant: 'warning',
+          actionable: true,
+          priority: 1,
+          notificationIds: [notification.id],
+          occurredAt: notification.created_at,
+        });
+      });
 
     const unverifiedSelfLogs = attendance.filter((a) => {
       if (a.is_founder_override) return false;
@@ -543,9 +569,28 @@ export const Navbar: React.FC<NavbarProps> = ({ showDesktopNavigation = true }) 
     userNotifications
       .filter((notification) => notification.event_type !== 'advance_request_submitted' && !notification.read_at)
       .forEach((notification) => {
-        const workerName = workers.find((worker) => worker.id === notification.worker_id)?.name || 'Worker';
-        const siteName = projects.find((project) => project.id === notification.project_id)?.name || 'your assigned site';
-        const eventCopy = {
+        // Leave decisions have no worker, site or amount — surface them on
+        // the Leave page instead of the Bale request flow.
+        if (notification.event_type === 'leave_request_approved' || notification.event_type === 'leave_request_rejected') {
+          const approved = notification.event_type === 'leave_request_approved';
+          allNotifications.push({
+            id: `supervisor-leave-${notification.id}`,
+            signature: `supervisor-leave:${notification.id}`,
+            title: approved ? 'Leave request approved' : 'Leave request not approved',
+            description: approved
+              ? 'Your leave request was approved by the Founder.'
+              : 'Your leave request was not approved by the Founder.',
+            actionLabel: 'View leave requests',
+            href: '/leave',
+            variant: approved ? 'success' : 'danger',
+            actionable: true,
+            priority: 1,
+            notificationIds: [notification.id],
+            occurredAt: notification.created_at,
+          });
+          return;
+        }
+        const eventCopyMap: Record<string, { title: string; message: string; actionLabel: string; variant: 'success' | 'danger' | 'info' }> = {
           advance_request_approved: {
             title: 'Bale request approved',
             message: 'was approved and is waiting for payment confirmation.',
@@ -570,7 +615,13 @@ export const Navbar: React.FC<NavbarProps> = ({ showDesktopNavigation = true }) 
             actionLabel: 'View request',
             variant: 'info' as const,
           },
-        }[notification.event_type];
+        };
+        const eventCopy = eventCopyMap[notification.event_type];
+        // Unknown event types (including leave_request_submitted, which is
+        // addressed to Founders) never reach this branch — skip defensively.
+        if (!eventCopy) return;
+        const workerName = workers.find((worker) => worker.id === notification.worker_id)?.name || 'Worker';
+        const siteName = projects.find((project) => project.id === notification.project_id)?.name || 'your assigned site';
         const requestQuery = notification.advance_request_id
           ? `&request=${encodeURIComponent(notification.advance_request_id)}`
           : '';
@@ -579,7 +630,7 @@ export const Navbar: React.FC<NavbarProps> = ({ showDesktopNavigation = true }) 
           id: `supervisor-bale-${notification.id}`,
           signature: `supervisor-bale:${notification.id}`,
           title: eventCopy.title,
-          description: `${workerName}’s request for ${formatPHP(notification.requested_amount)} at ${siteName} ${eventCopy.message}`,
+          description: `${workerName}’s request for ${formatPHP(notification.requested_amount ?? 0)} at ${siteName} ${eventCopy.message}`,
           actionLabel: eventCopy.actionLabel,
           href: `/advances?tab=requests${requestQuery}`,
           variant: eventCopy.variant,

@@ -50,6 +50,8 @@ import { loadProjectRollCall, projectRollCallFingerprint, type ProjectRollCallSn
 import { RollCallWalkthrough } from '@/components/dashboard/RollCallWalkthrough';
 import type { HistoryRecord, HistorySheet } from '@/lib/attendance/history';
 import { HistorySheetRecords } from '@/components/attendance/HistorySheetRecords';
+import { AttendanceHistoryCalendar } from '@/components/attendance/AttendanceHistoryCalendar';
+import { summarizeAttendanceByDate } from '@/lib/attendance/calendar';
 
 const EMPTY_ROLL_CALL: ProjectRollCallSnapshot = { workerIds: [], records: [] };
 
@@ -248,6 +250,11 @@ function AttendancePageInner() {
   const [isHistoryFilterSheetOpen, setIsHistoryFilterSheetOpen] = useState(false);
   const [expandedHistorySheets, setExpandedHistorySheets] = useState<Record<string, boolean>>({});
   const [historyRevision, setHistoryRevision] = useState(0);
+  const [historyCalendarMonth, setHistoryCalendarMonth] = useState<string>(today);
+  const historyCalendarSummaries = useMemo(
+    () => summarizeAttendanceByDate(attendance, historyProjectFilter),
+    [attendance, historyProjectFilter]
+  );
   const [debouncedHistorySearch, setDebouncedHistorySearch] = useState('');
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedHistorySearch(historySearchQuery), 300);
@@ -2017,6 +2024,18 @@ function AttendancePageInner() {
                 </div>
               </div>
             </Modal>
+
+            <AttendanceHistoryCalendar
+              monthCursor={historyCalendarMonth}
+              selectedDate={historyDateFilter || today}
+              todayISO={today}
+              summariesByDate={historyCalendarSummaries}
+              onMonthChange={setHistoryCalendarMonth}
+              onSelectDate={(dateISO) => {
+                setHistoryDateFilter(dateISO);
+                setHistoryCalendarMonth(dateISO);
+              }}
+            />
 
             <div className="space-y-1 text-xs text-ink-secondary">
               <p aria-live="polite">{history.loading || isHistorySearchSettling ? 'Updating results…' : history.error ? 'History could not be loaded; retry to update results.' : `Showing ${history.items.length} date/site ${history.items.length === 1 ? 'sheet' : 'sheets'} from the server. Counts reflect the current filters.`}</p>
