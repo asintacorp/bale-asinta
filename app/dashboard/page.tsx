@@ -14,6 +14,7 @@ import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Modal } from '@/components/ui/Modal';
 import { Textarea } from '@/components/ui/Input';
+import { CompanyTagline } from '@/components/ui/CompanyTagline';
 import { buildReminderSMS, estimateSMSSegments } from '@/lib/sms/templates';
 import { loadSMSTemplate } from '@/lib/sms/loadTemplate';
 import { formatDatePH, formatPeso } from '@/lib/email/format';
@@ -705,6 +706,7 @@ export default function FounderDashboard() {
             <h1 className="mt-3 text-2xl font-semibold tracking-tight text-navy sm:text-3xl">
               Studio overview
             </h1>
+            <CompanyTagline className="mt-1" />
             <p className="mt-1.5 max-w-2xl text-xs leading-relaxed text-ink-secondary sm:text-sm">
               {activeProject
                 ? `Focused project view for ${activeProject.name}—balances, workforce pay, daily budget burn, and follow-ups.`

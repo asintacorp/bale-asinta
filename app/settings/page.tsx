@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/Card';
 import { AsintaEmblem, AsintaWordmark } from '@/components/ui/AsintaLogo';
+import { CompanyTagline } from '@/components/ui/CompanyTagline';
 import { TemplateEditorCard } from '@/components/email/TemplateEditorCard';
 import { SmsTemplateCard } from '@/components/email/SmsTemplateCard';
 import { TestEmailCard } from '@/components/email/TestEmailCard';
@@ -195,7 +196,7 @@ export default function SettingsPage() {
                 </div>
                 <div>
                   <CardTitle>Asinta Corp. Studio Profile</CardTitle>
-                  <CardDescription>Architecture curated to your style — built with quality and precision</CardDescription>
+                  <CompanyTagline />
                 </div>
               </div>
               <AsintaWordmark height={20} className="hidden sm:block" />

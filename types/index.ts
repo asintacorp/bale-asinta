@@ -145,18 +145,39 @@ export type AdvanceRequestNotificationType =
   | 'advance_request_submitted'
   | 'advance_request_approved'
   | 'advance_request_rejected'
-  | 'advance_request_issued';
+  | 'advance_request_issued'
+  | 'leave_request_submitted'
+  | 'leave_request_approved'
+  | 'leave_request_rejected';
 
 export interface UserNotification {
   id: string;
   recipient_id: string;
   event_type: AdvanceRequestNotificationType;
   advance_request_id: string | null;
+  leave_request_id?: string | null;
   worker_id: string | null;
   project_id: string | null;
-  requested_amount: number;
+  /** Amount for advance-request events; null for leave events. */
+  requested_amount: number | null;
   created_at: string;
   read_at: string | null;
+}
+
+export type SupervisorLeaveStatus = 'pending' | 'approved' | 'rejected';
+
+export interface SupervisorLeaveRequest {
+  id: string;
+  supervisor_id: string;
+  start_date: string;
+  end_date: string;
+  reason: string;
+  status: SupervisorLeaveStatus;
+  submitted_at: string;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  remarks: string | null;
+  payroll_conflict: boolean;
 }
 
 export interface Advance {

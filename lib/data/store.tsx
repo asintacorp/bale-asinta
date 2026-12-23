@@ -214,7 +214,10 @@ const mapAdvanceRequest = (row: any): AdvanceRequest => ({
 
 const mapUserNotification = (row: any): UserNotification => ({
   ...row,
-  requested_amount: toNumber(row.requested_amount),
+  // Leave events carry no amount; keep null instead of inventing a total.
+  requested_amount: row.requested_amount === null || row.requested_amount === undefined
+    ? null
+    : toNumber(row.requested_amount),
 });
 
 const mapAttendance = (row: any): Attendance => ({

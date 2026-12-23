@@ -8,7 +8,7 @@
 -- will fail. Check with verify-live.sql before running.
 --
 -- GENERATED FILE — do not edit. Regenerate with `npm run build:apply-sql`.
--- Generated: 2026-11-06T02:17:29.633Z
+-- Generated: 2026-12-23T09:15:22.301Z
 --
 -- Source files (in execution order) and their SHA-256:
 --   20260913000000_bale_schema.sql  df054d9d265045b9…
@@ -32,6 +32,18 @@
 --   20261105000001_mfa_table_storage_policies.sql  910f9670a7c9d5d2…
 --   20261105000002_expense_breakdown.sql  c336bdc3b88b3137…
 --   20261106000000_expense_drafts.sql  270d79fc0bd4a57b…
+--   20261106000001_sms_template.sql  201c6d1c52deebd0…
+--   20261106000002_project_photos.sql  0b9ec2f9299ed70f…
+--   20261106000003_reminder_settings_foundation.sql  b2c8baaf26031aa9…
+--   20261107000000_team_update_repair.sql  fb1ce483c4c682bb…
+--   20261107000001_atomic_supervisor_assignments.sql  e1a800530dcabf25…
+--   20261107000002_project_worker_lists.sql  170326a4d94934bb…
+--   20261107000003_guarded_team_removal.sql  30e94a936fef57fe…
+--   20261107000004_reminder_channel_epochs.sql  6bbc37796c19419e…
+--   20261107000006_guarded_worker_removal.sql  c73ec5df27edfbcd…
+--   20261117000001_expense_soft_delete.sql  d4d5a484841dd36e…
+--   20261223000000_repair_advance_deduction_rpc.sql  f8f067e733ad5310…
+--   20261223000001_supervisor_leave_requests.sql  51f80c05efa4db14…
 --
 -- After running: execute supabase/apply/verify-live.sql and confirm every
 -- row reports PASS. Procedure: docs/MIGRATION_RUNBOOK.md.
@@ -2727,5 +2739,908 @@ CREATE POLICY "mfa_session_required" ON public.expense_drafts AS RESTRICTIVE
   FOR ALL TO authenticated
   USING ((SELECT public.session_assurance_satisfied()))
   WITH CHECK ((SELECT public.session_assurance_satisfied()));
+
+
+-- @@ source: 20261106000001_sms_template.sql
+
+-- One firm-wide SMS template. This adds no changes to existing tables or sending settings.
+CREATE TABLE public.sms_template_settings (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  message_template text NOT NULL CHECK (char_length(message_template) BETWEEN 1 AND 1000),
+  revision integer NOT NULL DEFAULT 1 CHECK (revision > 0),
+  updated_by uuid REFERENCES public.users(id),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE public.sms_template_settings ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.sms_template_settings FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE ON public.sms_template_settings TO authenticated;
+GRANT ALL ON public.sms_template_settings TO service_role;
+CREATE POLICY "Founders manage SMS template" ON public.sms_template_settings
+  FOR ALL TO authenticated USING ((SELECT public.is_founder()))
+  WITH CHECK ((SELECT public.is_founder()));
+CREATE POLICY "mfa_session_required" ON public.sms_template_settings AS RESTRICTIVE
+  FOR ALL TO authenticated USING ((SELECT public.session_assurance_satisfied()))
+  WITH CHECK ((SELECT public.session_assurance_satisfied()));
+
+
+-- @@ source: 20261106000002_project_photos.sql
+
+-- Isolated private storage. No existing project columns or storage policies change.
+-- Only trusted server routes can access the metadata or the bucket; they verify
+-- the caller's session assurance and visible project before using service_role.
+-- Fail closed if a new broad Storage policy could expose this private bucket.
+-- The reviewed existing policies are receipt-only; no new policy is installed.
+DO $$
+BEGIN
+  LOCK TABLE storage.objects, storage.buckets IN SHARE MODE;
+  PERFORM pg_catalog.set_config('search_path', '', true);
+  IF (SELECT pg_catalog.count(*) FROM pg_catalog.pg_policy WHERE polrelid = 'storage.objects'::pg_catalog.regclass) <> 4
+    OR (SELECT pg_catalog.count(*) FROM pg_catalog.pg_policy p
+      WHERE p.polrelid = 'storage.objects'::pg_catalog.regclass
+        AND p.polpermissive AND p.polroles = ARRAY['authenticated'::pg_catalog.regrole::pg_catalog.oid]
+        AND ((p.polname = 'Founders can read expense receipts' AND p.polcmd = 'r')
+          OR (p.polname = 'Founders can update expense receipts' AND p.polcmd = 'w')
+          OR (p.polname = 'Founders can delete expense receipts' AND p.polcmd = 'd'))
+        AND pg_catalog.pg_get_expr(p.polqual, p.polrelid) = $predicate$((bucket_id = 'receipts'::text) AND public.is_founder())$predicate$
+        AND p.polwithcheck IS NULL) <> 3
+    OR (SELECT pg_catalog.count(*) FROM pg_catalog.pg_policy p
+      WHERE p.polrelid = 'storage.objects'::pg_catalog.regclass
+        AND p.polpermissive AND p.polroles = ARRAY['authenticated'::pg_catalog.regrole::pg_catalog.oid]
+        AND p.polname = 'Founders can upload expense receipts' AND p.polcmd = 'a'
+        AND p.polqual IS NULL
+        AND pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) = $predicate$((bucket_id = 'receipts'::text) AND public.is_founder())$predicate$) <> 1 THEN
+    RAISE EXCEPTION 'Storage policies differ from the reviewed receipt-only policies';
+  END IF;
+END $$;
+
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES ('project-photos', 'project-photos', false, 3145728, ARRAY['image/jpeg','image/png','image/webp']);
+
+CREATE TABLE public.project_photos (
+  project_id uuid PRIMARY KEY REFERENCES public.projects(id) ON DELETE CASCADE,
+  object_path text NOT NULL UNIQUE,
+  version uuid NOT NULL DEFAULT gen_random_uuid(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE public.project_photos ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.project_photos FROM PUBLIC, anon, authenticated;
+GRANT ALL ON public.project_photos TO service_role;
+
+
+-- @@ source: 20261106000003_reminder_settings_foundation.sql
+
+-- Safe foundation only: automatic sending cannot be switched on until a later,
+-- separately reviewed migration removes the temporary rollout constraint.
+CREATE TABLE public.reminder_settings (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  master_enabled boolean NOT NULL DEFAULT false,
+  email_enabled boolean NOT NULL DEFAULT false,
+  sms_enabled boolean NOT NULL DEFAULT false,
+  revision integer NOT NULL DEFAULT 1 CHECK (revision > 0),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by uuid REFERENCES public.users(id),
+  CONSTRAINT reminder_settings_rollout_locked CHECK (master_enabled = false)
+);
+
+INSERT INTO public.reminder_settings (singleton) VALUES (true);
+ALTER TABLE public.reminder_settings ENABLE ROW LEVEL SECURITY;
+-- Supabase projects may have broad default grants: explicitly remove them.
+REVOKE ALL ON public.reminder_settings FROM PUBLIC, anon, authenticated;
+GRANT SELECT, UPDATE ON public.reminder_settings TO authenticated;
+GRANT SELECT, UPDATE ON public.reminder_settings TO service_role;
+CREATE POLICY "Founders manage reminder settings" ON public.reminder_settings
+  FOR ALL TO authenticated USING ((SELECT public.is_founder()))
+  WITH CHECK ((SELECT public.is_founder()));
+CREATE POLICY "mfa_session_required" ON public.reminder_settings AS RESTRICTIVE
+  FOR ALL TO authenticated USING ((SELECT public.session_assurance_satisfied()))
+  WITH CHECK ((SELECT public.session_assurance_satisfied()));
+
+-- Revisions and change timestamps are server-controlled even for direct RLS
+-- clients. The API uses revision in its UPDATE predicate to reject stale tabs.
+CREATE FUNCTION public.stamp_reminder_settings() RETURNS trigger
+LANGUAGE plpgsql SET search_path = '' AS $$
+BEGIN
+  NEW.singleton := OLD.singleton;
+  NEW.revision := OLD.revision + 1;
+  NEW.updated_at := now();
+  NEW.updated_by := auth.uid();
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER reminder_settings_stamp BEFORE UPDATE ON public.reminder_settings
+  FOR EACH ROW EXECUTE FUNCTION public.stamp_reminder_settings();
+REVOKE ALL ON FUNCTION public.stamp_reminder_settings() FROM PUBLIC, anon, authenticated;
+
+
+-- @@ source: 20261107000000_team_update_repair.sql
+
+-- Targeted repair for installations missing the guarded team-profile update.
+-- The deletion RPC is intentionally NOT installed by this repair: later schema
+-- additions need a fresh deletion dependency review. No existing rows are changed.
+-- Serialize profile mutations and protect the last Founder, even for old
+-- service-role clients using direct UPDATE/DELETE. Profile deletion and its
+-- database cleanup are atomic; Supabase Auth removal remains a separate call.
+CREATE SCHEMA IF NOT EXISTS app_private;
+REVOKE ALL ON SCHEMA app_private FROM PUBLIC, anon, authenticated, service_role;
+CREATE TABLE IF NOT EXISTS app_private.founder_guard (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  revision bigint NOT NULL DEFAULT 0
+);
+INSERT INTO app_private.founder_guard (singleton) VALUES (true) ON CONFLICT DO NOTHING;
+REVOKE ALL ON app_private.founder_guard FROM PUBLIC, anon, authenticated, service_role;
+
+-- Updating rather than merely locking the row also makes a concurrent stale
+-- REPEATABLE READ transaction fail with serialization_failure rather than
+-- letting it use a snapshot from before the previous change.
+CREATE OR REPLACE FUNCTION app_private.lock_founder_guard()
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  UPDATE app_private.founder_guard SET revision = revision + 1 WHERE singleton = true;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Founder guard is unavailable.' USING ERRCODE = '55000'; END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION app_private.lock_user_mutations()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  PERFORM app_private.lock_founder_guard();
+  RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION app_private.check_founder_after_update()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM old_user_rows WHERE role = 'founder') AND
+     NOT EXISTS (SELECT 1 FROM public.users WHERE role = 'founder') THEN
+    RAISE EXCEPTION 'Cannot remove the last Founder account.' USING ERRCODE = '23514';
+  END IF;
+  RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION app_private.check_founder_after_delete()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM deleted_user_rows WHERE role = 'founder') AND
+     NOT EXISTS (SELECT 1 FROM public.users WHERE role = 'founder') THEN
+    RAISE EXCEPTION 'Cannot remove the last Founder account.' USING ERRCODE = '23514';
+  END IF;
+  RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION app_private.prevent_user_truncate()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  RAISE EXCEPTION 'User profiles cannot be truncated.' USING ERRCODE = '23514';
+END;
+$$;
+
+DROP TRIGGER IF EXISTS lock_user_mutations ON public.users;
+CREATE TRIGGER lock_user_mutations BEFORE UPDATE OR DELETE ON public.users
+FOR EACH STATEMENT EXECUTE FUNCTION app_private.lock_user_mutations();
+DROP TRIGGER IF EXISTS check_founder_after_update ON public.users;
+CREATE TRIGGER check_founder_after_update AFTER UPDATE ON public.users
+REFERENCING OLD TABLE AS old_user_rows FOR EACH STATEMENT EXECUTE FUNCTION app_private.check_founder_after_update();
+DROP TRIGGER IF EXISTS check_founder_after_delete ON public.users;
+CREATE TRIGGER check_founder_after_delete AFTER DELETE ON public.users
+REFERENCING OLD TABLE AS deleted_user_rows FOR EACH STATEMENT EXECUTE FUNCTION app_private.check_founder_after_delete();
+DROP TRIGGER IF EXISTS prevent_user_truncate ON public.users;
+CREATE TRIGGER prevent_user_truncate BEFORE TRUNCATE ON public.users
+FOR EACH STATEMENT EXECUTE FUNCTION app_private.prevent_user_truncate();
+
+-- Only the server-side service role may invoke these; the server authenticates
+-- the caller and passes its user ID, which is re-checked under the guard.
+CREATE OR REPLACE FUNCTION public.update_team_profile_guarded(p_actor uuid, p_target uuid, p_name text, p_role text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE v_target public.users%ROWTYPE; v_updated public.users%ROWTYPE;
+BEGIN
+  PERFORM app_private.lock_founder_guard();
+  IF NOT EXISTS (SELECT 1 FROM public.users WHERE id = p_actor AND role = 'founder') THEN
+    RAISE EXCEPTION 'Founder access is required.' USING ERRCODE = '42501';
+  END IF;
+  IF p_target = p_actor AND p_role IS DISTINCT FROM 'founder' THEN
+    RAISE EXCEPTION 'You cannot demote your own Founder account.' USING ERRCODE = '22023';
+  END IF;
+  IF p_name IS NULL OR length(btrim(p_name)) < 2 OR p_role IS NULL OR p_role NOT IN ('founder', 'supervisor') THEN
+    RAISE EXCEPTION 'Invalid team profile.' USING ERRCODE = '22023';
+  END IF;
+  SELECT * INTO v_target FROM public.users WHERE id = p_target FOR UPDATE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Team account not found.' USING ERRCODE = 'P0002'; END IF;
+  UPDATE public.users SET name = btrim(p_name), role = p_role WHERE id = p_target RETURNING * INTO v_updated;
+  RETURN to_jsonb(v_updated);
+END;
+$$;
+
+
+REVOKE ALL ON FUNCTION public.update_team_profile_guarded(uuid, uuid, text, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.update_team_profile_guarded(uuid, uuid, text, text) TO service_role;
+
+
+-- @@ source: 20261107000001_atomic_supervisor_assignments.sql
+
+-- Project assignments are replaced in one transaction, not a delete followed
+-- by a separate insert. Caller authorization is verified by the server and
+-- again under the same team-profile guard used by profile changes.
+CREATE OR REPLACE FUNCTION public.replace_supervisor_projects_guarded(
+  p_actor uuid, p_target uuid, p_projects uuid[]
+) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE v_projects uuid[];
+BEGIN
+  PERFORM app_private.lock_founder_guard();
+  IF NOT EXISTS (SELECT 1 FROM public.users WHERE id=p_actor AND role='founder') THEN
+    RAISE EXCEPTION 'Founder access is required.' USING ERRCODE='42501';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.users WHERE id=p_target AND role='supervisor' FOR UPDATE) THEN
+    RAISE EXCEPTION 'Supervisor account not found.' USING ERRCODE='22023';
+  END IF;
+  IF p_projects IS NULL OR cardinality(p_projects)>1000 OR array_position(p_projects, NULL) IS NOT NULL THEN
+    RAISE EXCEPTION 'Invalid project list.' USING ERRCODE='22023';
+  END IF;
+  SELECT coalesce(array_agg(DISTINCT p ORDER BY p), ARRAY[]::uuid[]) INTO v_projects FROM unnest(p_projects) p;
+  -- Prevent project deletion between validation and insertion.
+  PERFORM id FROM public.projects WHERE id=ANY(v_projects) ORDER BY id FOR KEY SHARE;
+  IF (SELECT count(*) FROM public.projects WHERE id=ANY(v_projects)) <> cardinality(v_projects) THEN
+    RAISE EXCEPTION 'One or more projects are unavailable.' USING ERRCODE='22023';
+  END IF;
+  DELETE FROM public.project_supervisors WHERE supervisor_id=p_target AND NOT (project_id=ANY(v_projects));
+  INSERT INTO public.project_supervisors (project_id, supervisor_id)
+    SELECT p, p_target FROM unnest(v_projects) p ON CONFLICT (project_id,supervisor_id) DO NOTHING;
+  RETURN jsonb_build_object('project_count',cardinality(v_projects));
+END;
+$$;
+REVOKE ALL ON FUNCTION public.replace_supervisor_projects_guarded(uuid,uuid,uuid[]) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.replace_supervisor_projects_guarded(uuid,uuid,uuid[]) TO service_role;
+
+
+-- @@ source: 20261107000002_project_worker_lists.sql
+
+-- Explicit current project membership. No historic attendance is inferred.
+CREATE TABLE public.project_worker_assignments (
+  project_id uuid NOT NULL REFERENCES public.projects(id) ON DELETE CASCADE,
+  worker_id uuid NOT NULL REFERENCES public.workers(id) ON DELETE RESTRICT,
+  active boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by uuid REFERENCES public.users(id) ON DELETE SET NULL,
+  PRIMARY KEY(project_id,worker_id)
+);
+ALTER TABLE public.project_worker_assignments ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.project_worker_assignments FROM PUBLIC, anon, authenticated;
+GRANT SELECT ON public.project_worker_assignments TO authenticated;
+GRANT ALL ON public.project_worker_assignments TO service_role;
+CREATE POLICY "Project members can view worker assignments" ON public.project_worker_assignments
+  FOR SELECT TO authenticated USING ((SELECT public.is_founder()) OR public.is_supervisor_assigned(project_id));
+CREATE POLICY "mfa_session_required" ON public.project_worker_assignments AS RESTRICTIVE
+  FOR SELECT TO authenticated USING ((SELECT public.session_assurance_satisfied()));
+
+-- These rows make a retry of the exact same registration request safe. They are
+-- private to service-role functions and contain no names, pay or contact details.
+CREATE TABLE app_private.project_worker_create_requests (
+  request_id uuid PRIMARY KEY,
+  actor_id uuid REFERENCES public.users(id) ON DELETE SET NULL,
+  project_id uuid REFERENCES public.projects(id) ON DELETE CASCADE,
+  worker_id uuid NOT NULL REFERENCES public.workers(id) ON DELETE RESTRICT,
+  fingerprint text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+REVOKE ALL ON app_private.project_worker_create_requests FROM PUBLIC, anon, authenticated, service_role;
+
+-- All functions below are server-only: the API checks verified Auth + MFA and
+-- passes that identity; the database independently rechecks and locks scope.
+CREATE FUNCTION app_private.lock_project_worker_access(p_actor uuid, p_project uuid)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE v_role text;
+BEGIN
+  SELECT role INTO v_role FROM public.users WHERE id=p_actor FOR SHARE;
+  IF v_role IS NULL OR v_role NOT IN ('founder','supervisor') THEN
+    RAISE EXCEPTION 'Project access required' USING ERRCODE='42501';
+  END IF;
+  PERFORM id FROM public.projects WHERE id=p_project FOR KEY SHARE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Project not found' USING ERRCODE='22023'; END IF;
+  IF v_role='supervisor' THEN
+    PERFORM 1 FROM public.project_supervisors WHERE supervisor_id=p_actor AND project_id=p_project FOR KEY SHARE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Project access required' USING ERRCODE='42501'; END IF;
+  END IF;
+END;
+$$;
+REVOKE ALL ON FUNCTION app_private.lock_project_worker_access(uuid,uuid) FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE FUNCTION public.set_project_worker_guarded(p_actor uuid,p_project uuid,p_worker uuid,p_active boolean)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE v_worker_active boolean;
+BEGIN
+  PERFORM app_private.lock_project_worker_access(p_actor,p_project);
+  IF p_active IS NULL THEN RAISE EXCEPTION 'Invalid assignment' USING ERRCODE='22023'; END IF;
+  SELECT active INTO v_worker_active FROM public.workers WHERE id=p_worker FOR SHARE;
+  IF NOT FOUND OR (p_active AND v_worker_active IS NOT TRUE) THEN RAISE EXCEPTION 'Worker unavailable' USING ERRCODE='22023'; END IF;
+  IF p_active THEN
+    INSERT INTO public.project_worker_assignments(project_id,worker_id,active,updated_by)
+      VALUES(p_project,p_worker,true,p_actor)
+      ON CONFLICT (project_id,worker_id) DO UPDATE SET active=true,updated_at=now(),updated_by=p_actor;
+  ELSE
+    UPDATE public.project_worker_assignments SET active=false,updated_at=now(),updated_by=p_actor
+      WHERE project_id=p_project AND worker_id=p_worker AND active=true;
+  END IF;
+  RETURN jsonb_build_object('worker_id',p_worker,'active',p_active);
+END;
+$$;
+REVOKE ALL ON FUNCTION public.set_project_worker_guarded(uuid,uuid,uuid,boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.set_project_worker_guarded(uuid,uuid,uuid,boolean) TO service_role;
+
+CREATE FUNCTION public.create_project_worker_guarded(
+  p_actor uuid,p_project uuid,p_request uuid,p_name text,p_position text,p_contact text,p_rate numeric,p_rate_type text
+) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE v_previous app_private.project_worker_create_requests%ROWTYPE; v_fingerprint text;
+BEGIN
+  PERFORM app_private.lock_project_worker_access(p_actor,p_project);
+  IF p_request IS NULL OR p_name IS NULL OR length(btrim(p_name)) NOT BETWEEN 2 AND 120
+    OR p_position IS NULL OR length(btrim(p_position)) NOT BETWEEN 1 AND 120
+    OR p_contact IS NULL OR length(btrim(p_contact)) > 100
+    OR p_rate IS NULL OR p_rate < 0 OR p_rate > 99999999.99 OR p_rate <> trunc(p_rate,2)
+    OR p_rate_type NOT IN ('daily','hourly') OR p_rate_type IS NULL THEN
+    RAISE EXCEPTION 'Invalid worker details' USING ERRCODE='22023';
+  END IF;
+  v_fingerprint := md5(jsonb_build_array(btrim(p_name),btrim(p_position),btrim(p_contact),p_rate,p_rate_type)::text);
+  PERFORM pg_advisory_xact_lock(hashtextextended('project-worker:' || p_request::text,0));
+  SELECT * INTO v_previous FROM app_private.project_worker_create_requests WHERE request_id=p_request;
+  IF FOUND THEN
+    IF v_previous.actor_id IS DISTINCT FROM p_actor OR v_previous.project_id IS DISTINCT FROM p_project OR v_previous.fingerprint IS DISTINCT FROM v_fingerprint THEN
+      RAISE EXCEPTION 'Registration request does not match' USING ERRCODE='22023';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.project_worker_assignments WHERE project_id=p_project AND worker_id=v_previous.worker_id AND active=true) THEN
+      RAISE EXCEPTION 'Registration already completed; check project team' USING ERRCODE='22023';
+    END IF;
+    RETURN jsonb_build_object('worker_id',v_previous.worker_id,'replayed',true);
+  END IF;
+  -- A collision never updates an existing worker or their pay.
+  INSERT INTO public.workers(id,name,position,contact_number,pay_rate,pay_rate_type,active)
+    VALUES(p_request,btrim(p_name),btrim(p_position),COALESCE(NULLIF(btrim(p_contact),''),'—'),p_rate,p_rate_type,true);
+  INSERT INTO public.project_worker_assignments(project_id,worker_id,active,updated_by)
+    VALUES(p_project,p_request,true,p_actor);
+  INSERT INTO app_private.project_worker_create_requests(request_id,actor_id,project_id,worker_id,fingerprint)
+    VALUES(p_request,p_actor,p_project,p_request,v_fingerprint);
+  RETURN jsonb_build_object('worker_id',p_request,'replayed',false);
+END;
+$$;
+REVOKE ALL ON FUNCTION public.create_project_worker_guarded(uuid,uuid,uuid,text,text,text,numeric,text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.create_project_worker_guarded(uuid,uuid,uuid,text,text,text,numeric,text) TO service_role;
+
+
+-- @@ source: 20261107000003_guarded_team_removal.sql
+
+-- This guard preserves attribution and historical records. It removes only an
+-- unreferenced profile; project assignments and personal notifications are
+-- explicitly allowed to cascade. Auth removal remains a separate API call.
+CREATE OR REPLACE FUNCTION public.delete_team_profile_guarded(p_actor uuid, p_target uuid)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+  v_target public.users%ROWTYPE;
+  v_actor_email text;
+  v_ref record;
+  v_referenced boolean;
+BEGIN
+  -- Each reference check must see commits that completed while waiting for the
+  -- target row lock. Fail closed under stale transaction snapshots.
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'TEAM_REMOVAL_REQUIRES_READ_COMMITTED' USING ERRCODE = 'P1002';
+  END IF;
+  PERFORM app_private.lock_founder_guard();
+  SELECT email INTO v_actor_email FROM public.users WHERE id = p_actor AND role = 'founder';
+  IF NOT FOUND THEN RAISE EXCEPTION 'Founder access is required.' USING ERRCODE = '42501'; END IF;
+  IF p_target IS NULL OR p_target = p_actor THEN RAISE EXCEPTION 'You cannot remove your own account.' USING ERRCODE = '22023'; END IF;
+  SELECT * INTO v_target FROM public.users WHERE id = p_target FOR UPDATE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Team account not found.' USING ERRCODE = 'P0002'; END IF;
+  IF v_target.role = 'founder' AND (SELECT count(*) FROM public.users WHERE role = 'founder') <= 1 THEN
+    RAISE EXCEPTION 'Cannot remove the last Founder account.' USING ERRCODE = '23514';
+  END IF;
+  -- Later custom triggers could have side effects beyond FK cascades.
+  IF EXISTS (
+    SELECT 1 FROM pg_trigger t
+    WHERE NOT t.tgisinternal AND t.tgenabled <> 'D'
+      AND t.tgrelid IN ('public.users'::regclass, 'public.project_supervisors'::regclass, 'public.user_notifications'::regclass)
+      AND NOT (t.tgrelid = 'public.users'::regclass AND t.tgname IN ('lock_user_mutations', 'check_founder_after_update', 'check_founder_after_delete', 'prevent_user_truncate'))
+  ) THEN RAISE EXCEPTION 'TEAM_REMOVAL_SCHEMA_REVIEW_REQUIRED' USING ERRCODE = 'P1002'; END IF;
+
+  -- Enumerate *all* referencing foreign keys, including ones added later. A
+  -- target row lock makes concurrent FK insertions wait until this transaction
+  -- finishes. Unknown composite relationships fail closed rather than being
+  -- accidentally cascaded or detached.
+  FOR v_ref IN
+    SELECT n.nspname, t.relname, c.conkey, c.confdeltype,
+           a.attname AS column_name
+    FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    LEFT JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+    WHERE c.contype = 'f' AND c.confrelid = 'public.users'::regclass
+  LOOP
+    IF array_length(v_ref.conkey, 1) IS DISTINCT FROM 1 OR v_ref.column_name IS NULL THEN
+      RAISE EXCEPTION 'TEAM_REMOVAL_SCHEMA_REVIEW_REQUIRED' USING ERRCODE = 'P1002';
+    END IF;
+    IF v_ref.nspname = 'public' AND v_ref.confdeltype = 'c' AND
+      ((v_ref.relname = 'project_supervisors' AND v_ref.column_name = 'supervisor_id') OR
+       (v_ref.relname = 'user_notifications' AND v_ref.column_name = 'recipient_id')) THEN
+      -- Do not allow a later schema addition to turn these intentional
+      -- cascades into indirect deletion or mutation of other records.
+      IF EXISTS (SELECT 1 FROM pg_constraint child WHERE child.contype = 'f' AND child.confrelid = format('%I.%I', v_ref.nspname, v_ref.relname)::regclass) THEN
+        RAISE EXCEPTION 'TEAM_REMOVAL_SCHEMA_REVIEW_REQUIRED' USING ERRCODE = 'P1002';
+      END IF;
+      CONTINUE;
+    END IF;
+    EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.%I WHERE %I = $1)', v_ref.nspname, v_ref.relname, v_ref.column_name)
+      INTO v_referenced USING p_target;
+    IF v_referenced THEN RAISE EXCEPTION 'TEAM_ACCOUNT_HAS_LINKED_RECORDS' USING ERRCODE = 'P1001'; END IF;
+  END LOOP;
+
+  DELETE FROM public.users WHERE id = p_target;
+  INSERT INTO public.audit_log (actor_id, actor_email, action, table_name, record_id, before_row, after_row)
+    VALUES (p_actor, v_actor_email, 'delete', 'users', p_target, to_jsonb(v_target), NULL);
+  RETURN to_jsonb(v_target);
+END;
+$$;
+REVOKE ALL ON FUNCTION public.delete_team_profile_guarded(uuid, uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.delete_team_profile_guarded(uuid, uuid) TO service_role;
+
+
+-- @@ source: 20261107000004_reminder_channel_epochs.sql
+
+-- Capture when each channel becomes effectively enabled (master AND channel).
+-- The rollout constraint is deliberately unchanged: sending remains locked OFF.
+ALTER TABLE public.reminder_settings
+  ADD COLUMN email_effective_since timestamptz,
+  ADD COLUMN sms_effective_since timestamptz,
+  ADD CONSTRAINT reminder_email_epoch_consistent CHECK ((email_effective_since IS NOT NULL) = (master_enabled AND email_enabled)),
+  ADD CONSTRAINT reminder_sms_epoch_consistent CHECK ((sms_effective_since IS NOT NULL) = (master_enabled AND sms_enabled));
+
+CREATE OR REPLACE FUNCTION public.stamp_reminder_settings() RETURNS trigger
+LANGUAGE plpgsql SET search_path = '' AS $$
+BEGIN
+  NEW.singleton := OLD.singleton;
+  NEW.revision := OLD.revision + 1;
+  NEW.updated_at := now();
+  NEW.updated_by := auth.uid();
+  -- Ignore all caller-supplied epochs, even on direct table updates.
+  IF NEW.master_enabled AND NEW.email_enabled THEN
+    NEW.email_effective_since := CASE WHEN OLD.master_enabled AND OLD.email_enabled THEN OLD.email_effective_since ELSE clock_timestamp() END;
+  ELSE NEW.email_effective_since := NULL; END IF;
+  IF NEW.master_enabled AND NEW.sms_enabled THEN
+    NEW.sms_effective_since := CASE WHEN OLD.master_enabled AND OLD.sms_enabled THEN OLD.sms_effective_since ELSE clock_timestamp() END;
+  ELSE NEW.sms_effective_since := NULL; END IF;
+  RETURN NEW;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.stamp_reminder_settings() FROM PUBLIC, anon, authenticated;
+
+
+-- @@ source: 20261107000006_guarded_worker_removal.sql
+
+-- Removal is an archive: preserve worker IDs, attendance, payroll and Bale.
+-- This migration adds the mechanism only; it does not remove any worker.
+ALTER TABLE public.workers ADD COLUMN removed_at timestamptz;
+ALTER TABLE public.workers ADD CONSTRAINT removed_workers_are_inactive CHECK (removed_at IS NULL OR active = false);
+
+CREATE OR REPLACE FUNCTION public.set_workers_removed_guarded(p_actor uuid, p_ids uuid[], p_remove boolean)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+  v_actor_email text;
+  v_id uuid;
+  v_before public.workers%ROWTYPE;
+  v_after public.workers%ROWTYPE;
+  v_project_ids uuid[];
+  v_status text;
+  v_results jsonb := '[]'::jsonb;
+BEGIN
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'WORKER_REMOVAL_REQUIRES_READ_COMMITTED' USING ERRCODE = 'P1002';
+  END IF;
+  PERFORM app_private.lock_founder_guard();
+  SELECT email INTO v_actor_email FROM public.users WHERE id = p_actor AND role = 'founder';
+  IF NOT FOUND THEN RAISE EXCEPTION 'Founder access is required.' USING ERRCODE = '42501'; END IF;
+  IF p_remove IS NULL OR p_ids IS NULL OR cardinality(p_ids) < 1 OR cardinality(p_ids) > 100
+    OR array_position(p_ids,NULL) IS NOT NULL OR (SELECT count(DISTINCT id) FROM unnest(p_ids) AS id) <> cardinality(p_ids) THEN
+    RAISE EXCEPTION 'Invalid worker selection.' USING ERRCODE = '22023';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid IN ('public.workers'::regclass,'public.project_worker_assignments'::regclass) AND NOT t.tgisinternal AND t.tgenabled <> 'D') THEN
+    RAISE EXCEPTION 'WORKER_REMOVAL_SCHEMA_REVIEW_REQUIRED' USING ERRCODE = 'P1002';
+  END IF;
+  FOR v_id IN SELECT id FROM unnest(p_ids) id ORDER BY id LOOP
+    SELECT * INTO v_before FROM public.workers WHERE id=v_id FOR UPDATE;
+    IF NOT FOUND THEN
+      v_results := v_results || jsonb_build_array(jsonb_build_object('id',v_id,'status','missing'));
+      CONTINUE;
+    END IF;
+    IF p_remove AND v_before.removed_at IS NOT NULL THEN
+      v_results := v_results || jsonb_build_array(jsonb_build_object('id',v_id,'status','already_removed'));
+      CONTINUE;
+    ELSIF NOT p_remove AND v_before.removed_at IS NULL THEN
+      v_results := v_results || jsonb_build_array(jsonb_build_object('id',v_id,'status','already_available'));
+      CONTINUE;
+    END IF;
+    v_project_ids := ARRAY[]::uuid[];
+    IF p_remove THEN
+      -- Keep the assignment rows for history, but remove current team access.
+      WITH changed AS (
+        UPDATE public.project_worker_assignments SET active=false,updated_at=now(),updated_by=p_actor
+        WHERE worker_id=v_id AND active=true RETURNING project_id
+      ) SELECT coalesce(array_agg(project_id ORDER BY project_id),ARRAY[]::uuid[]) INTO v_project_ids FROM changed;
+      UPDATE public.workers SET active=false,removed_at=now() WHERE id=v_id RETURNING * INTO v_after;
+      v_status := 'removed';
+    ELSE
+      -- Restoration is intentionally inactive. Re-activation and project team
+      -- assignment remain separate, explicit decisions.
+      UPDATE public.workers SET active=false,removed_at=NULL WHERE id=v_id RETURNING * INTO v_after;
+      v_status := 'restored';
+    END IF;
+    INSERT INTO public.audit_log(actor_id,actor_email,action,table_name,record_id,before_row,after_row)
+      VALUES(p_actor,v_actor_email,'update','workers',v_id,to_jsonb(v_before),jsonb_build_object('worker',to_jsonb(v_after),'removed_from_project_ids',to_jsonb(v_project_ids)));
+    v_results := v_results || jsonb_build_array(jsonb_build_object('id',v_id,'status',v_status));
+  END LOOP;
+  RETURN jsonb_build_object('results',v_results);
+END;
+$$;
+REVOKE ALL ON FUNCTION public.set_workers_removed_guarded(uuid,uuid[],boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.set_workers_removed_guarded(uuid,uuid[],boolean) TO service_role;
+-- No routine client-side hard deletion: history must remain linked to workers.
+REVOKE DELETE ON public.workers FROM PUBLIC, anon, authenticated;
+
+
+-- @@ source: 20261117000001_expense_soft_delete.sql
+
+-- Soft delete support for expenses
+-- Adds removed_at column so expenses can be marked as removed instead of hard-deleted
+-- Preserves financial audit trail while hiding removed expenses from the ledger
+
+ALTER TABLE public.expenses ADD COLUMN IF NOT EXISTS removed_at timestamptz;
+
+-- Index for faster filtering of active (non-removed) expenses
+CREATE INDEX IF NOT EXISTS idx_expenses_removed_at ON public.expenses(removed_at);
+
+-- Comment for documentation
+COMMENT ON COLUMN public.expenses.removed_at IS 'Timestamp when the expense was soft-deleted. NULL means active.';
+
+
+-- @@ source: 20261223000000_repair_advance_deduction_rpc.sql
+
+-- Repair: restore the two advance RPCs that 20261102000000_atomic_payroll_payments.sql
+-- defines but that are missing from installations built from an earlier variant
+-- of that migration (or where it was only partially applied).
+--
+-- Symptom on such an installation: PostgREST answers
+--   "Could not find the function public.record_advance_deduction_atomic(p_advance_id, p_amount) in the schema cache"
+-- (PGRST202) when recording a manual deduction, and the same for
+-- set_advance_status_atomic. The function is not merely stale in PostgREST's
+-- cache — it is absent from pg_proc altogether, so reloading the cache alone
+-- cannot help. set_payroll_status_atomic is already present on those
+-- installations, so it is intentionally NOT re-asserted here.
+--
+-- Idempotent: both functions use CREATE OR REPLACE and the grants are
+-- re-issued, so this is safe to run on an installation that already has them.
+-- No rows are changed. Requires public.advances, public.workers,
+-- public.audit_log and public.is_founder() (all from the base schema and the
+-- security hardening); if any is missing this fails loudly instead of
+-- half-restoring the ledger path.
+--
+-- The function bodies below are verbatim copies of the definitions in
+-- 20261102000000_atomic_payroll_payments.sql — keep them in sync if that
+-- migration is ever amended.
+
+CREATE OR REPLACE FUNCTION public.record_advance_deduction_atomic(p_advance_id uuid, p_amount numeric)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE
+  v_worker_id uuid;
+  v_before public.advances%ROWTYPE;
+  v_after public.advances%ROWTYPE;
+  v_email text;
+BEGIN
+  IF public.is_founder() IS NOT TRUE THEN RAISE EXCEPTION 'Founder access is required.' USING ERRCODE = '42501'; END IF;
+  IF p_amount IS NULL OR p_amount <= 0 OR p_amount <> round(p_amount, 2) THEN
+    RAISE EXCEPTION 'Enter a positive deduction with at most two decimal places.' USING ERRCODE = '22023';
+  END IF;
+  SELECT worker_id INTO v_worker_id FROM public.advances WHERE id = p_advance_id;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Advance not found.' USING ERRCODE = 'P0002'; END IF;
+  PERFORM 1 FROM public.workers WHERE id = v_worker_id FOR UPDATE;
+  SELECT * INTO v_before FROM public.advances WHERE id = p_advance_id FOR UPDATE;
+  IF NOT FOUND OR v_before.worker_id <> v_worker_id THEN
+    RAISE EXCEPTION 'Advance changed. Refresh and retry.' USING ERRCODE = '40001';
+  END IF;
+  IF v_before.status NOT IN ('active', 'partially_deducted') OR p_amount > v_before.amount - v_before.amount_deducted THEN
+    RAISE EXCEPTION 'The deduction exceeds the current active balance. Refresh and review the advance.' USING ERRCODE = '22023';
+  END IF;
+  UPDATE public.advances SET amount_deducted = amount_deducted + p_amount,
+    status = CASE WHEN amount_deducted + p_amount >= amount THEN 'fully_deducted' ELSE 'partially_deducted' END
+    WHERE id = p_advance_id RETURNING * INTO v_after;
+  SELECT email INTO v_email FROM public.users WHERE id = auth.uid();
+  INSERT INTO public.audit_log (actor_id, actor_email, action, table_name, record_id, before_row, after_row)
+    VALUES (auth.uid(), v_email, 'update', 'advances', v_before.id, to_jsonb(v_before), to_jsonb(v_after));
+  RETURN to_jsonb(v_after);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.set_advance_status_atomic(p_advance_id uuid, p_status text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE
+  v_worker_id uuid;
+  v_before public.advances%ROWTYPE;
+  v_after public.advances%ROWTYPE;
+  v_email text;
+BEGIN
+  IF public.is_founder() IS NOT TRUE THEN RAISE EXCEPTION 'Founder access is required.' USING ERRCODE = '42501'; END IF;
+  IF p_status IS NULL OR p_status NOT IN ('active', 'partially_deducted', 'fully_deducted', 'cancelled') THEN
+    RAISE EXCEPTION 'Invalid advance status.' USING ERRCODE = '22023';
+  END IF;
+  SELECT worker_id INTO v_worker_id FROM public.advances WHERE id = p_advance_id;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Advance not found.' USING ERRCODE = 'P0002'; END IF;
+  PERFORM 1 FROM public.workers WHERE id = v_worker_id FOR UPDATE;
+  SELECT * INTO v_before FROM public.advances WHERE id = p_advance_id FOR UPDATE;
+  IF NOT FOUND OR v_before.worker_id <> v_worker_id THEN
+    RAISE EXCEPTION 'Advance changed. Refresh and retry.' USING ERRCODE = '40001';
+  END IF;
+  IF (p_status = 'active' AND v_before.amount_deducted <> 0)
+     OR (p_status = 'partially_deducted' AND (v_before.amount_deducted <= 0 OR v_before.amount_deducted >= v_before.amount))
+     OR (p_status = 'fully_deducted' AND v_before.amount_deducted <> v_before.amount) THEN
+    RAISE EXCEPTION 'Advance status does not match its current balance.' USING ERRCODE = '22023';
+  END IF;
+  UPDATE public.advances SET status = p_status WHERE id = p_advance_id RETURNING * INTO v_after;
+  SELECT email INTO v_email FROM public.users WHERE id = auth.uid();
+  INSERT INTO public.audit_log (actor_id, actor_email, action, table_name, record_id, before_row, after_row)
+    VALUES (auth.uid(), v_email, 'update', 'advances', v_before.id, to_jsonb(v_before), to_jsonb(v_after));
+  RETURN to_jsonb(v_after);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.record_advance_deduction_atomic(uuid, numeric) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.set_advance_status_atomic(uuid, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.record_advance_deduction_atomic(uuid, numeric) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.set_advance_status_atomic(uuid, text) TO authenticated;
+
+-- Ask PostgREST to rebuild its schema cache from the catalog so the restored
+-- RPCs are visible to the app immediately. NOTIFY is delivered on commit,
+-- which is exactly when the functions become visible in pg_proc.
+NOTIFY pgrst, 'reload schema';
+
+
+-- @@ source: 20261223000001_supervisor_leave_requests.sql
+
+-- Supervisor leave filing.
+--
+-- Supervisors file their own unpaid leave requests; Founders approve or
+-- reject them. All writes go through the two SECURITY DEFINER functions
+-- below, which re-check role, date range, overlap and pending-only rules
+-- server-side. Direct INSERT/UPDATE/DELETE on the table is revoked from
+-- every client role; reads are RLS-scoped (own requests for Supervisors,
+-- all requests for Founders). No attendance or payroll rows are modified:
+-- an approved request is a record for the Founder to act on, not an
+-- automatic attendance or payroll change. If an approved request overlaps
+-- a finalized (approved/paid) payroll voucher for a worker linked to the
+-- Supervisor, the voucher is preserved and the request is flagged with
+-- payroll_conflict = true for authorized review.
+--
+-- Notifications reuse public.user_notifications: the event types and the
+-- leave_request_id column are added here, and a trigger emits
+-- leave_request_submitted (to every Founder) and
+-- leave_request_approved / leave_request_rejected (to the Supervisor).
+-- No email or SMS is sent. Idempotent: safe to re-run.
+
+CREATE TABLE IF NOT EXISTS public.supervisor_leave_requests (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  supervisor_id UUID NOT NULL REFERENCES public.users(id) ON DELETE RESTRICT,
+  start_date DATE NOT NULL,
+  end_date DATE NOT NULL,
+  reason TEXT NOT NULL CHECK (length(btrim(reason)) BETWEEN 1 AND 2000),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+  submitted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  reviewed_by UUID REFERENCES public.users(id) ON DELETE SET NULL,
+  reviewed_at TIMESTAMPTZ,
+  remarks TEXT CHECK (remarks IS NULL OR length(btrim(remarks)) <= 2000),
+  payroll_conflict BOOLEAN NOT NULL DEFAULT FALSE,
+  CHECK (end_date >= start_date),
+  CHECK ((status = 'pending' AND reviewed_by IS NULL AND reviewed_at IS NULL)
+         OR (status IN ('approved', 'rejected') AND reviewed_by IS NOT NULL AND reviewed_at IS NOT NULL))
+);
+
+CREATE INDEX IF NOT EXISTS idx_supervisor_leave_requests_supervisor_submitted
+  ON public.supervisor_leave_requests (supervisor_id, submitted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_supervisor_leave_requests_status_submitted
+  ON public.supervisor_leave_requests (status, submitted_at DESC);
+
+ALTER TABLE public.supervisor_leave_requests ENABLE ROW LEVEL SECURITY;
+REVOKE ALL PRIVILEGES ON TABLE public.supervisor_leave_requests FROM PUBLIC, anon, authenticated;
+GRANT SELECT ON TABLE public.supervisor_leave_requests TO authenticated;
+
+DROP POLICY IF EXISTS "Supervisors read their own leave requests" ON public.supervisor_leave_requests;
+CREATE POLICY "Supervisors read their own leave requests"
+  ON public.supervisor_leave_requests FOR SELECT TO authenticated
+  USING (supervisor_id = auth.uid());
+
+DROP POLICY IF EXISTS "Founders read all leave requests" ON public.supervisor_leave_requests;
+CREATE POLICY "Founders read all leave requests"
+  ON public.supervisor_leave_requests FOR SELECT TO authenticated
+  USING (public.is_founder());
+
+-- Leave events in the existing per-user notification table. Advance
+-- notifications keep their amount; leave events carry no amount, so
+-- requested_amount becomes nullable (existing rows keep their values).
+ALTER TABLE public.user_notifications
+  ADD COLUMN IF NOT EXISTS leave_request_id UUID
+    REFERENCES public.supervisor_leave_requests(id) ON DELETE SET NULL;
+ALTER TABLE public.user_notifications ALTER COLUMN requested_amount DROP NOT NULL;
+ALTER TABLE public.user_notifications DROP CONSTRAINT IF EXISTS user_notifications_event_type_check;
+ALTER TABLE public.user_notifications ADD CONSTRAINT user_notifications_event_type_check
+  CHECK (event_type IN (
+    'advance_request_submitted',
+    'advance_request_approved',
+    'advance_request_rejected',
+    'advance_request_issued',
+    'leave_request_submitted',
+    'leave_request_approved',
+    'leave_request_rejected'
+  ));
+CREATE UNIQUE INDEX IF NOT EXISTS user_notifications_leave_event_once
+  ON public.user_notifications (recipient_id, leave_request_id, event_type)
+  WHERE leave_request_id IS NOT NULL;
+
+CREATE OR REPLACE FUNCTION public.submit_supervisor_leave_request(
+  p_start_date date,
+  p_end_date date,
+  p_reason text
+) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE
+  v_supervisor_id uuid;
+  v_role text;
+  v_email text;
+  v_new public.supervisor_leave_requests%ROWTYPE;
+BEGIN
+  v_supervisor_id := auth.uid();
+  IF v_supervisor_id IS NULL THEN
+    RAISE EXCEPTION 'Sign in before filing a leave request.' USING ERRCODE = '28000';
+  END IF;
+  SELECT role, email INTO v_role, v_email FROM public.users WHERE id = v_supervisor_id;
+  IF NOT FOUND OR v_role IS DISTINCT FROM 'supervisor' THEN
+    RAISE EXCEPTION 'Only Supervisors can file leave requests.' USING ERRCODE = '42501';
+  END IF;
+  IF p_start_date IS NULL OR p_end_date IS NULL THEN
+    RAISE EXCEPTION 'Select a leave start and end date.' USING ERRCODE = '22023';
+  END IF;
+  IF p_end_date < p_start_date THEN
+    RAISE EXCEPTION 'The end date cannot be earlier than the start date.' USING ERRCODE = '22023';
+  END IF;
+  IF p_start_date < (now() AT TIME ZONE 'Asia/Manila')::date THEN
+    RAISE EXCEPTION 'The leave start date cannot be in the past.' USING ERRCODE = '22023';
+  END IF;
+  IF p_reason IS NULL OR length(btrim(p_reason)) < 1 OR length(btrim(p_reason)) > 2000 THEN
+    RAISE EXCEPTION 'Provide a reason of at most 2000 characters.' USING ERRCODE = '22023';
+  END IF;
+
+  -- Serialize submissions per Supervisor so two concurrent filings cannot
+  -- both pass the overlap check.
+  PERFORM pg_advisory_xact_lock(hashtext('supervisor_leave:' || v_supervisor_id::text));
+
+  IF EXISTS (
+    SELECT 1 FROM public.supervisor_leave_requests
+    WHERE supervisor_id = v_supervisor_id
+      AND status IN ('pending', 'approved')
+      AND start_date <= p_end_date
+      AND p_start_date <= end_date
+  ) THEN
+    RAISE EXCEPTION 'This leave overlaps a pending or approved leave request.' USING ERRCODE = '23514';
+  END IF;
+
+  INSERT INTO public.supervisor_leave_requests (supervisor_id, start_date, end_date, reason)
+  VALUES (v_supervisor_id, p_start_date, p_end_date, btrim(p_reason))
+  RETURNING * INTO v_new;
+
+  INSERT INTO public.audit_log (actor_id, actor_email, action, table_name, record_id, before_row, after_row)
+  VALUES (v_supervisor_id, v_email, 'insert', 'supervisor_leave_requests', v_new.id, NULL, to_jsonb(v_new));
+
+  RETURN to_jsonb(v_new);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.review_supervisor_leave_request(
+  p_request_id uuid,
+  p_decision text,
+  p_remarks text DEFAULT NULL
+) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE
+  v_before public.supervisor_leave_requests%ROWTYPE;
+  v_after public.supervisor_leave_requests%ROWTYPE;
+  v_email text;
+  v_payroll_conflict boolean := false;
+BEGIN
+  IF public.is_founder() IS NOT TRUE THEN
+    RAISE EXCEPTION 'Founder access is required.' USING ERRCODE = '42501';
+  END IF;
+  IF p_decision IS NULL OR p_decision NOT IN ('approved', 'rejected') THEN
+    RAISE EXCEPTION 'Decision must be approved or rejected.' USING ERRCODE = '22023';
+  END IF;
+  IF p_remarks IS NOT NULL AND length(btrim(p_remarks)) > 2000 THEN
+    RAISE EXCEPTION 'Remarks must be at most 2000 characters.' USING ERRCODE = '22023';
+  END IF;
+
+  SELECT * INTO v_before FROM public.supervisor_leave_requests WHERE id = p_request_id FOR UPDATE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Leave request not found.' USING ERRCODE = 'P0002'; END IF;
+  IF v_before.status <> 'pending' THEN
+    RAISE EXCEPTION 'Only pending leave requests can be reviewed. This request was already processed.' USING ERRCODE = '22023';
+  END IF;
+
+  -- Preserve finalized payroll: never modify it here. Only flag when an
+  -- approved request overlaps a finalized voucher for a worker linked to
+  -- the Supervisor by account id or by name (the linkage heuristic already
+  -- used for payroll generation).
+  IF p_decision = 'approved' AND EXISTS (
+    SELECT 1 FROM public.payroll
+    WHERE status IN ('approved', 'paid')
+      AND period_start <= v_before.end_date
+      AND v_before.start_date <= period_end
+      AND (
+        worker_id = v_before.supervisor_id
+        OR EXISTS (
+          SELECT 1 FROM public.workers w
+          JOIN public.users u ON u.role = 'supervisor'
+          WHERE w.id = public.payroll.worker_id
+            AND (u.id = v_before.supervisor_id
+                 OR lower(btrim(u.name)) = lower(btrim(w.name)))
+        )
+      )
+  ) THEN
+    v_payroll_conflict := true;
+  END IF;
+
+  UPDATE public.supervisor_leave_requests
+  SET status = p_decision,
+      reviewed_by = auth.uid(),
+      reviewed_at = NOW(),
+      remarks = NULLIF(btrim(p_remarks), ''),
+      payroll_conflict = v_payroll_conflict
+  WHERE id = p_request_id
+  RETURNING * INTO v_after;
+
+  SELECT email INTO v_email FROM public.users WHERE id = auth.uid();
+  INSERT INTO public.audit_log (actor_id, actor_email, action, table_name, record_id, before_row, after_row)
+  VALUES (auth.uid(), v_email, 'update', 'supervisor_leave_requests', v_before.id, to_jsonb(v_before), to_jsonb(v_after));
+
+  RETURN to_jsonb(v_after);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.submit_supervisor_leave_request(date, date, text) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.review_supervisor_leave_request(uuid, text, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.submit_supervisor_leave_request(date, date, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.review_supervisor_leave_request(uuid, text, text) TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.notify_supervisor_leave_event()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    INSERT INTO public.user_notifications (recipient_id, event_type, leave_request_id)
+    SELECT app_user.id, 'leave_request_submitted', NEW.id
+    FROM public.users AS app_user
+    WHERE app_user.role = 'founder'
+    ON CONFLICT (recipient_id, leave_request_id, event_type) WHERE leave_request_id IS NOT NULL DO NOTHING;
+  ELSIF OLD.status IS DISTINCT FROM NEW.status AND NEW.status IN ('approved', 'rejected') THEN
+    INSERT INTO public.user_notifications (recipient_id, event_type, leave_request_id)
+    VALUES (NEW.supervisor_id,
+            CASE NEW.status WHEN 'approved' THEN 'leave_request_approved' ELSE 'leave_request_rejected' END,
+            NEW.id)
+    ON CONFLICT (recipient_id, leave_request_id, event_type) WHERE leave_request_id IS NOT NULL DO NOTHING;
+  ELSE
+    RETURN NEW;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+-- Supabase default privileges pre-grant EXECUTE to anon/authenticated at
+-- creation, so revoke from both; the SECURITY DEFINER trigger still fires
+-- because trigger invocation does not depend on the caller's EXECUTE right.
+REVOKE ALL ON FUNCTION public.notify_supervisor_leave_event() FROM PUBLIC, anon;
+
+DROP TRIGGER IF EXISTS notify_supervisor_leave_event ON public.supervisor_leave_requests;
+CREATE TRIGGER notify_supervisor_leave_event
+  AFTER INSERT OR UPDATE OF status ON public.supervisor_leave_requests
+  FOR EACH ROW EXECUTE FUNCTION public.notify_supervisor_leave_event();
+
+NOTIFY pgrst, 'reload schema';
 
 commit;
